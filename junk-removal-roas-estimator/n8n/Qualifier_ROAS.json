@@ -1,0 +1,761 @@
+{
+  "name": "Agent_LP_Qualifier_ROAS (Testing)",
+  "nodes": [
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        968,
+        672
+      ],
+      "id": "REDACTED_ID",
+      "name": "Google Gemini Chat Model",
+      "credentials": {
+        "__redacted__": true
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get all rows from the Google Sheets Trigger\nconst rows = $items(\"Intake: New Lead from Google Sheet\");\n\n// Filter rows where leadFiles is empty/null/undefined\nconst filtered = rows.filter(row => {\n  const val = row.json.leadFiles;\n  return !val || val === \"\" || val === \"empty\";\n});\n\n// Map results, renaming leadId → jobId\nconst results = filtered.map(row => {\n  const { leadId, ...rest } = row.json;\n  return {\n    json: {\n      jobId: leadId, // rename field\n      ...rest\n    }\n  };\n});\n\nreturn results;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        640
+      ],
+      "id": "REDACTED_ID",
+      "name": "If No Image"
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 30,
+              "unit": "minutes"
+            }
+          ]
+        },
+        "documentId": {
+          "__rl": true,
+          "value": "REDACTED_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "ROAS_Postback_Infomration",
+          "cachedResultUrl": "REDACTED_URL"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 2003912125,
+          "mode": "list",
+          "cachedResultName": "Test estimate",
+          "cachedResultUrl": "REDACTED_URL"
+        },
+        "event": "rowAdded",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheetsTrigger",
+      "typeVersion": 1,
+      "position": [
+        -672,
+        544
+      ],
+      "id": "REDACTED_ID",
+      "name": "Intake: New Lead from Google Sheet",
+      "credentials": {
+        "__redacted__": true
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Clean & Split Image URLs ===\n// Purpose: Split the multi-line 'leadFiles' field from the intake sheet\n//          into one clean image URL per item.\n// Inputs:  Google Sheets Trigger rows with { leadId, leadFiles, row_number }.\n// Outputs: { leadId, row_number, imageUrl } for each valid image link.\n// Notes:   Keeps a placeholder when no image is provided so the flow continues.\n\nconst output = [];\n\nitems.forEach(item => {\n  const row = item.json;\n  const leadId = row.leadId;\n  const rowNum = row.row_number;\n\n  if (row.leadFiles && row.leadFiles.trim() !== \"\") {\n    // Split by newline\n    const links = row.leadFiles.split(/\\n/).map(l => l.trim()).filter(l => l !== \"\");\n\n    links.forEach(link => {\n      output.push({\n        json: {\n          leadId,\n          row_number: rowNum,\n          imageUrl: link\n        }\n      });\n    });\n  } else {\n    // No leadFiles, still output a placeholder if you want\n    output.push({\n      json: {\n        leadId,\n        row_number: rowNum,\n        imageUrl: null\n      }\n    });\n  }\n});\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -448,
+        424
+      ],
+      "id": "REDACTED_ID",
+      "name": "Clean & Split Image URLs"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Filter Invalid / HEIC Images ===\n// Purpose: Remove entries that lack an image URL or use .heic / .heif formats.\n// Inputs:  Items from “Clean & Split Image URLs”.\n// Outputs: Valid image objects with _imageGate metadata for debugging.\n// Notes:   Prevents unsupported files from reaching the vision model.\n\n\nfunction normalizeUrl(raw) {\n  const s = (raw ?? '').toString().trim();\n  if (!s || ['null','undefined'].includes(s.toLowerCase())) return { raw: s, path: '' };\n\n  // Try URL parsing first\n  try {\n    const u = new URL(s);\n    return { raw: s, path: u.pathname || '' };\n  } catch {\n    // Fallback: strip query/fragment manually\n    const noFrag  = s.split('#', 1)[0];\n    const noQuery = noFrag.split('?', 1)[0];\n    return { raw: s, path: noQuery };\n  }\n}\n\nfunction getExt(path) {\n  const seg = (path || '').split('/').pop() || '';\n  const dot = seg.lastIndexOf('.');\n  if (dot < 0) return '';\n  return seg.slice(dot + 1).toLowerCase();\n}\n\nconst kept = [];\nlet blockedNoImage = 0;\nlet blockedHeic = 0;\n\nfor (const item of items) {\n  const rawUrl = item.json?.imageUrl;\n  const norm   = normalizeUrl(rawUrl);\n\n  const hasImage = Boolean(norm.raw && norm.raw.trim() && !['null','undefined'].includes(norm.raw.toLowerCase()));\n  if (!hasImage) {\n    blockedNoImage++;\n    continue; // drop\n  }\n\n  const ext   = getExt(norm.path);        // e.g. \"jpg\", \"heic\"\n  const isHeic = ext === 'heic';\n\n  // Optional: if you sometimes have MIME type available, block HEIC there too\n  const mime  = (item.json?.imageMimeType || '').toString().toLowerCase();\n  const mimeHeic = mime.includes('image/heic') || mime.includes('image/heif');\n\n  if (isHeic || mimeHeic) {\n    blockedHeic++;\n    continue; // drop\n  }\n\n  kept.push({\n    json: {\n      ...item.json,\n      _imageGate: { status: 'ok', ext, normalizedPath: norm.path }\n    }\n  });\n}\n\n// Optional: leave a breadcrumb in logs (visible in n8n execution)\nconsole.log(`[image-gate] kept=${kept.length} blockedNoImage=${blockedNoImage} blockedHeic=${blockedHeic}`);\n\nreturn kept;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -224,
+        424
+      ],
+      "id": "REDACTED_ID",
+      "name": "Filter Invalid / HEIC Images"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        0,
+        424
+      ],
+      "id": "REDACTED_ID",
+      "name": "Iterate per Photo"
+    },
+    {
+      "parameters": {
+        "resource": "REDACTED_RESOURCE",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o",
+          "mode": "list",
+          "cachedResultName": "GPT-4O"
+        },
+        "text": "=You are analyzing photos for a junk removal service estimate.\n\nLead ID: {{ $json.leadId }}\n\nYour task is to create a detailed bullet-point list of all visible junk items that should be hauled away.\n\nInstructions:\n- Include the **Lead ID** at the very top of the output exactly as provided.\n- Provide a bullet-point list of items:\n  - Group similar items together.\n  - Estimate quantities and sizes where possible. If uncertain, use ranges.\n  - Mention condition (rusted, dirty, broken, etc.).\n  - If an item is unclear, mark it as \"uncertain\".\n- Err on the side of including anything that could plausibly be considered junk.\n- Do not provide pricing, only descriptions.\n\nOutput format:\nLead ID:  {{ $json.leadId }}\n- Item 1 …\n- Item 2 …\n- Item 3 …\n",
+        "imageUrls": "={{ $json.imageUrl }}",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        224,
+        472
+      ],
+      "id": "REDACTED_ID",
+      "name": "Visual Item Detector (GPT-4o)",
+      "credentials": {
+        "__redacted__": true
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Extract Lead IDs ===\n// Purpose: Parse the Lead ID and item description from the detector output.\n// Inputs:  item.json.content containing “Job ID: ####” lines.\n// Outputs: { leadId, description } for joining with sheet data.\n// Notes:   Standardizes ID format for later merging.\n\n\n// Loop through all incoming items\nreturn items.map(item => {\n  const content = item.json.content || \"\";\n\n  // Extract Job ID (first line after \"Job ID:\")\n  const idMatch = content.match(/Job ID:\\s*(\\d+)/i);\n  const jobId = idMatch ? idMatch[1] : null;\n\n  // Extract description (everything after Job ID line)\n  const description = content.replace(/Job ID:.*\\n?/, '').trim();\n\n  return {\n    json: {\n      jobId,\n      description\n    }\n  };\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        280
+      ],
+      "id": "REDACTED_ID",
+      "name": "Extract Lead IDs"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Merge Descriptions + Sheet Data ===\n// Purpose: Combine photo-based descriptions with customer form data.\n// Inputs:  { Lead Id, description } from “Extract Lead IDs”\n//          and sheet rows from “Intake: New Lead from Google Sheet”.\n// Outputs: Unified records { leadId, description, …formFields }.\n// Notes:   Prepares complete context for AI estimation.\n\n\n// Get inputs\nconst descItems = $items(\"Extract Lead IDs\");       // branch with jobId + description\nconst sheetItems = $items(\"Intake: New Lead from Google Sheet\"); // ✅ now pulling from the trigger\n\n// Build lookup maps (jobId → array of descriptions)\nconst descMap = {};\nfor (const item of descItems) {\n  const jobId = item.json.jobId?.toString();\n  if (jobId) {\n    if (!descMap[jobId]) descMap[jobId] = [];\n    if (item.json.description) {\n      descMap[jobId].push(item.json.description);\n    }\n  }\n}\n\n// Build sheet map (jobId → sheetRow)\nconst sheetMap = {};\nfor (const row of sheetItems) {\n  const leadId = row.json.leadId?.toString();\n  if (leadId) {\n    sheetMap[leadId] = row.json;\n  }\n}\n\n// Collect all unique IDs from both sources\nconst allIds = new Set([\n  ...Object.keys(descMap),\n  ...Object.keys(sheetMap),\n]);\n\nconst results = [];\nfor (const id of allIds) {\n  // Join multiple descriptions into one string\n  const description = descMap[id]?.join(\"\\n---\\n\") || \"\";\n  const sheetRow = sheetMap[id] || {};\n\n  results.push({\n    json: {\n      jobId: id,\n      description,\n      ...sheetRow, // merge sheet fields (email, zipCode, etc.)\n    }\n  });\n}\n\nreturn results;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        280
+      ],
+      "id": "REDACTED_ID",
+      "name": "Merge Descriptions + Sheet Data"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        672,
+        448
+      ],
+      "id": "REDACTED_ID",
+      "name": "Combine Image & Form Data"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=You are a junk-removal price estimator.\n\nInputs\n- Items from image analysis (bullet list):  {{ $json.description }}\n- Customer message:                        {{ $json['Describe your service needs. *'] }}\n- Location (zip/address):                  {{ $json.zipCode }} {{ $json.address }}\n- Lead ID:                                 {{ $json.leadId }}\n\nCritical rules\n1) Copy the Lead ID **exactly** as given into the JSON. Never invent or alter it.\n2) Build a single merged inventory:\n   - Combine image items + customer message.\n   - If an item is only in the customer message, include it and tag as \"customer-reported only\".\n3) Choose ONE load size (volume):\n   - \"minimum/single item\"\n   - \"1/8 truck load\"\n   - \"1/4 truck load\"\n   - \"1/2 truck load\"\n   - \"full truck load (12–15 cubic yards)\"\n   Decide strictly from the described items. Don’t exaggerate volume.\n4) Price selection:\n   - Baseline ranges (before any local adjustment):\n     • minimum:     100–150\n     • 1/8:         150–200\n     • 1/4:         200–300\n     • 1/2:         350–450\n     • full:        600–750\n   - Within a range:\n     • Use midpoint for mixed small items.\n     • Use upper bound for bulky items (e.g., couches).\n   - Local adjustment (applied to the chosen baseline value):\n     • Urban/high-cost areas: +10% to +15%\n     • Rural/low-cost areas: −10% to −15%\n     • Otherwise: 0%\n     • Never exceed the **baseline minimum of the next higher tier** after adjustment.\n5) Currency:\n   - Output estimatedPriceUSD as INTEGER (no \"$\").\n   - Output estimatedPriceCAD as INTEGER using fixed rate 1 USD = 1.35 CAD.\n\nOutput format\n- Return ONLY a single fenced JSON block exactly like this:\n\n```json\n{\n  \"estimate\": {\n    \"leadId\": \"{{ $json.leadId }}\",\n    \"mergedItemList\": [\n      \"string\"\n    ],\n    \"estimatedVolume\": \"one of: minimum/single item, 1/8 truck load, 1/4 truck load, 1/2 truck load, full truck load (12–15 cubic yards)\",\n    \"estimatedPriceUSD\": 0,\n    \"estimatedPriceCAD\": 0\n  },\n  \"reasoning\": \"Short explanation of how you chose the volume and local adjustment.\"\n}\n",
+        "hasOutputParser": true,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2,
+      "position": [
+        896,
+        448
+      ],
+      "id": "REDACTED_ID",
+      "name": "AI Estimator (Pricing Logic)"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Parse AI JSON Output (single output + fallbacks from Intake + processedAt) ===\n// Purpose: Parses AI JSON, tags _status + adds fallback identifiers (gclid, timestamp)\n// and includes a real-time 'processedAt' field for each record.\n\nconst inputItems = $input.all();\nconst intakeItems = $items(\"Intake: New Lead from Google Sheet\") || [];\nconst results = [];\n\n// Helper to safely grab matching row from Intake\nfunction getIntakeByIndex(i) {\n  const src = (intakeItems[i]?.json) || (intakeItems[0]?.json) || {};\n  return {\n    timestamp: src.timestamp ?? src[\"Time stamp\"] ?? src.time ?? null,\n    gclid: src.gclid ?? src[\"Click ID\"] ?? null,\n  };\n}\n\nfor (let i = 0; i < inputItems.length; i++) {\n  const item = inputItems[i];\n  const upstreamLeadId = item.json.leadId ?? null;\n  const raw = item.json.output;\n\n  // Always stamp when processed\n  const processedAt = new Date().toISOString();\n\n  // Pull timestamp + gclid from the Intake node\n  const { timestamp, gclid } = getIntakeByIndex(i);\n\n  // Helper to push an error record\n  const pushErr = (type, msg, preview) => results.push({\n    json: {\n      processedAt,\n      leadId: upstreamLeadId,\n      clickId: gclid,\n      timestamp,\n      _status: \"error\",\n      _errorType: type,\n      _errorMessage: msg,\n      _rawPreview: preview\n    }\n  });\n\n  if (!raw) {\n    pushErr(\"NO_OUTPUT\", \"No 'output' field on item\", \"—\");\n    continue;\n  }\n\n  try {\n    const m = raw.match(/```json([\\s\\S]*?)```/);\n    if (!m) {\n      pushErr(\"NO_JSON_BLOCK\", \"No ```json fenced block found in model output\", raw.substring(0, 200));\n      continue;\n    }\n\n    const parsed = JSON.parse(m[1].trim());\n    const parsedLeadId = parsed?.estimate?.leadId ?? null;\n    const leadId = upstreamLeadId ?? parsedLeadId ?? null;\n    const priceUSD = parsed?.estimate?.estimatedPriceUSD;\n    const priceNum = Number(priceUSD);\n\n    if (!leadId || !Number.isFinite(priceNum)) {\n      pushErr(\n        \"BAD_CONTENT\",\n        !leadId ? \"Missing leadId after parsing\" : \"estimatedPriceUSD is missing or not numeric\",\n        m[1].trim().substring(0, 200)\n      );\n      continue;\n    }\n\n    // ✅ Success record\n    results.push({\n      json: {\n        processedAt,\n        leadId,\n        clickId: gclid,\n        timestamp,\n        estimatedPriceUSD: priceNum,\n        _status: \"ok\"\n      }\n    });\n\n  } catch (e) {\n    pushErr(\"PARSE_ERROR\", e.message || String(e), raw.substring(0, 200));\n  }\n}\n\nreturn results;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1248,
+        448
+      ],
+      "id": "REDACTED_ID",
+      "name": "Parse AI JSON Output"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Format for Google Ads ROAS Sheet ===\n// Purpose: Align AI estimates with lead data for Google Ads ROAS reporting.\n// Inputs:  Sheet rows + AI estimate data.\n// Outputs: Standardized rows { Time stamp, Click ID, Phone, Email, Value (USD), Currency }.\n// Notes:   Normalizes timestamps and extracts GCLID for conversion attribution.\n\n\n// 1) All rows from the Google Sheets Trigger (by name)\nconst sheetItems = $items(\"Intake: New Lead from Google Sheet\") || [];\n\n// 2) All items from the estimate node (previous step by default)\nconst estimateItems = $input.all() || [];\n\n// Helper to normalize timestamp: remove milliseconds (\".123\") but keep trailing \"Z\"\nfunction normalizeTimestamp(ts) {\n  if (ts == null) return null;\n  const s = String(ts).trim();\n  // If already like 2024-09-29T12:34:56Z or 2024-09-29T12:34:56.123Z\n  // drop the fractional part but keep Z\n  let out = s.replace(/\\.\\d+(?=Z)/, '');\n  if (/Z$/.test(out)) return out;\n\n  // Otherwise try to coerce into yyyy-mm-ddThh:mm:ssZ\n  const noFrac = s.split('.')[0]; // remove anything after first dot\n  const m = noFrac.match(/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}/);\n  if (m) return m[0] + 'Z';\n  if (noFrac.length >= 19) return noFrac.slice(0, 19) + 'Z';\n  return noFrac || null;\n}\n\n// Helper: get gclid from row (use field first; else parse from requestedUrl)\nfunction getGclid(row = {}) {\n  // Coerce direct field to string (avoids .trim on non-strings)\n  let gclid = row.gclid == null ? \"\" : String(row.gclid).trim();\n\n  // Fallback: extract from requestedUrl querystring\n  if (!gclid && row.requestedUrl != null) {\n    const urlStr = String(row.requestedUrl);\n    const m = urlStr.match(/[?&]gclid=([^&#\\s]+)/i);\n    if (m) {\n      try {\n        gclid = decodeURIComponent(m[1]).trim();\n      } catch {\n        gclid = m[1].trim();\n      }\n    }\n  }\n\n  return gclid || null;\n}\n\n// 3) Map estimates by unified ID (jobId/leadId/id)\nconst estMap = new Map();\nfor (const it of estimateItems) {\n  const e = (it && it.json) ? it.json : {};\n  const key = (e.jobId ?? e.leadId ?? e.id)?.toString() ?? \"\";\n  if (key) estMap.set(key, e);\n}\n\n// 4) Build output in the required order, using the cleaned-up timestamp\nconst out = [];\nfor (const it of sheetItems) {\n  const t = (it && it.json) ? it.json : {};\n  const key = (t.leadId ?? t.jobId ?? t.id)?.toString() ?? \"\";\n  const e = key ? (estMap.get(key) || {}) : {};\n\n  const ts = normalizeTimestamp(t.timestamp);\n  const clickId = getGclid(t); // Click ID contains the gclid (or null)\n\n  out.push({\n    json: {\n      \"Time stamp\": ts,\n      \"Click ID\": clickId,\n      \"Phone\": t.phone ?? null,\n      \"Email\": t.email ?? null,\n      \"Value (USD)\": e.estimatedPriceUSD ?? null,\n      \"Currency\": \"USD\"\n    }\n  });\n}\n\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1472,
+        352
+      ],
+      "id": "REDACTED_ID",
+      "name": "Format for Google Ads ROAS Sheet"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Validate Value Bounds ===\n// Purpose: Ensure estimated values are numeric and within 0 – 10 000 USD.\n// Inputs:  item.json.value | estimatedPriceUSD from previous node.\n// Outputs: Normalized value + _validateValue.status ('ok'|'clamped'|'invalid').\n// Notes:   Prevents invalid or extreme prices from corrupting ROAS data.\n\n\nconst CONFIG = {\n  sourceKeys: ['value', 'estimatedPriceUSD', 'Value', 'Value (USD)'], // order = priority\n  min: 0,          // lower bound\n  max: 10000,      // upper bound (adjust to your domain)\n  roundToCents: true,\n};\n\nfunction pickNumber(j, keys){\n  for (const k of keys) {\n    const v = j[k];\n    if (v !== undefined && v !== null && v !== '') {\n      const n = Number(v);\n      if (Number.isFinite(n)) return n;\n    }\n  }\n  return undefined;\n}\nconst toCents = x => Math.round(Number(x) * 100);\nconst fromCents = c => c / 100;\n\nconst out = [];\nlet invalid = 0, clamped = 0;\n\nfor (const it of items) {\n  const j = it.json || {};\n  let v = pickNumber(j, CONFIG.sourceKeys);\n\n  if (v === undefined) {\n    invalid++;\n    out.push({ json: { ...j, _validateValue: { status: 'invalid', reason: 'missing_or_not_numeric' } } });\n    continue;\n  }\n\n  // Clamp\n  let status = 'ok';\n  if (v < CONFIG.min) { v = CONFIG.min; status = 'clamped'; clamped++; }\n  if (v > CONFIG.max) { v = CONFIG.max; status = 'clamped'; clamped++; }\n\n  // Round to cents\n  if (CONFIG.roundToCents) v = fromCents(toCents(v));\n\n  out.push({\n    json: {\n      ...j,\n      value: v, // normalized field your downstream nodes use\n      _validateValue: { status }\n    }\n  });\n}\n\nconsole.log(`[validate-value] out=${out.length} invalid=${invalid} clamped=${clamped}`);\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1696,
+        352
+      ],
+      "id": "REDACTED_ID",
+      "name": "Validate Value Bounds"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Normalize Timestamp + Key ===\n// Purpose: Convert timestamps to ISO and build a composite unique key.\n// Inputs:  { clickId, leadId, email, timestamp }.\n// Outputs: timestamp_iso + Key for deduplication and write-tracking.\n// Notes:   Used by Write Governor to prevent duplicate entries.\n\n\nfunction pick(j, keys) {\n  for (const k of keys) {\n    const v = j[k];\n    if (v !== undefined && v !== null && v !== '') return v;\n  }\n  return undefined;\n}\n\nfunction normalizeIso(ts) {\n  if (!ts) return null;\n  // Some sheets include \"Z\" already; others are plain strings. Let Date parse then force ISO.\n  const d = new Date(ts);\n  if (isNaN(d.getTime())) return null;\n  return d.toISOString(); // deterministic\n}\n\nconst out = [];\n\nfor (const it of items) {\n  const j = it.json || {};\n  const rawTs = pick(j, ['timestamp','Timestamp','Time stamp','time','date','Date']);\n  const iso = normalizeIso(rawTs);\n\n  // choose best identifier\n  const clickId = pick(j, ['clickId','Click ID','gclid','gclidId']);\n  const leadId  = pick(j, ['leadId','Lead ID','lead_id']);\n  const email   = pick(j, ['email','Email']);\n\n  // Build composite key (ID + ISO time)\n  let id = clickId ?? leadId ?? email ?? null;\n  let Key = null;\n  if (id && iso) Key = `${id}|${iso}`;\n  else if (id)   Key = String(id); // weaker, but still something\n  else if (iso)  Key = `ts|${iso}`; // last resort\n\n  out.push({\n    json: {\n      ...j,\n      // keep both for reference\n      timestamp_raw: rawTs ?? j.timestamp_raw,\n      timestamp_iso: iso ?? j.timestamp_iso,\n      // for downstream nodes and writing to the output sheet\n      Key,\n    }\n  });\n}\n\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        352
+      ],
+      "id": "REDACTED_ID",
+      "name": "Normalize Timestamp + Key"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Write Governor (Dedupe & Limit) ===\n// Purpose: Block invalid, duplicate, or excessive writes to the output sheet.\n// Inputs:  Normalized items with value + Key.\n// Outputs: Allowed items (status 'ok') or blocked items with reason.\n// Notes:   Enforces batch-cap and supports dry-run testing for safe operation.\n\nconst CONFIG = {\n  dryRun: false,           // set true to test\n  maxEditsPerRun: 200,\n  requireValueField: true, // set false temporarily if you're still mapping value upstream\n};\n\n// helper: first non-nullish from a list of keys\nfunction pick(j, keys) {\n  for (const k of keys) if (j[k] !== undefined && j[k] !== null && j[k] !== '') return j[k];\n  return undefined;\n}\n\nfunction isFiniteNumber(x){ return Number.isFinite(Number(x)); }\n\n// Build a stable key from available fields (handles spaced names)\nfunction keyFrom(j) {\n  if (j.Key) return String(j.Key);\n  // fallback (just in case)\n  const leadId  = j.leadId ?? j['Lead ID'];\n  const clickId = j.clickId ?? j['Click ID'] ?? j.gclid;\n  const iso     = j.timestamp_iso ?? j['Time stamp'] ?? j['timestamp'];\n  if (clickId && iso) return `${clickId}|${iso}`;\n  if (leadId && iso)  return `${leadId}|${iso}`;\n  if (clickId)        return `click:${clickId}`;\n  if (leadId)         return `lead:${leadId}`;\n  return null;\n}\n\n// Find value from common names\nfunction valueFrom(j) {\n  const raw = pick(j, ['value','Value','Value (USD)','estimatedPriceUSD','estimated_value_usd']);\n  return raw === undefined ? undefined : Number(raw);\n}\n\nlet allowed = [];\nlet blocked = [];\nlet edits = 0;\nconst seen = new Set();\n\nlet stats = { invalid_value:0, missing_key:0, duplicate_in_batch:0, cap:0 };\n\nfor (const it of items) {\n  const j = it.json || {};\n  const key = keyFrom(j);\n  const val = valueFrom(j);\n\n  if (CONFIG.requireValueField) {\n    if (!isFiniteNumber(val) || Number(val) < 0) {\n      stats.invalid_value++;\n      blocked.push({ json: { ...j, _write:{status:'blocked', reason:'invalid_value'} } });\n      continue;\n    }\n  }\n\n  if (!key) {\n    stats.missing_key++;\n    blocked.push({ json: { ...j, _write:{status:'blocked', reason:'missing_unique_key'} } });\n    continue;\n  }\n\n  if (seen.has(key)) {\n    stats.duplicate_in_batch++;\n    blocked.push({ json: { ...j, _write:{status:'blocked', reason:'duplicate_in_batch', key} } });\n    continue;\n  }\n  seen.add(key);\n\n  if (CONFIG.dryRun) {\n    allowed.push({ json: { ...j, value: val, _write:{status:'dry_run', key} } });\n    continue;\n  }\n\n  if (edits >= CONFIG.maxEditsPerRun) {\n    stats.cap++;\n    blocked.push({ json: { ...j, _write:{status:'blocked', reason:'cap_reached', key} } });\n    continue;\n  }\n\n  edits += 1;\n  allowed.push({ json: { ...j, value: val, _write:{status:'ok', key, editNumber: edits} } });\n}\n\nconsole.log(`[write-governor] allowed=${allowed.length} blocked=${blocked.length} `\n  + `invalid_value=${stats.invalid_value} missing_key=${stats.missing_key} `\n  + `duplicate_in_batch=${stats.duplicate_in_batch} cap=${stats.cap} `\n  + `dryRun=${CONFIG.dryRun} capLimit=${CONFIG.maxEditsPerRun}`);\n\nreturn allowed;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2144,
+        352
+      ],
+      "id": "REDACTED_ID",
+      "name": "Write Governor (Dedupe & Limit)"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "REDACTED_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "ROAS_Postback_Infomration",
+          "cachedResultUrl": "REDACTED_URL"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 143634008,
+          "mode": "list",
+          "cachedResultName": "Sheet4",
+          "cachedResultUrl": "REDACTED_URL"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Time stamp",
+              "displayName": "Time stamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Click ID",
+              "displayName": "Click ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Phone",
+              "displayName": "Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Value (USD)",
+              "displayName": "Value (USD)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Currency",
+              "displayName": "Currency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "value",
+              "displayName": "value",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "_write",
+              "displayName": "_write",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "_validateValue",
+              "displayName": "_validateValue",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2368,
+        256
+      ],
+      "id": "REDACTED_ID",
+      "name": "Write to ROAS Sheet",
+      "credentials": {
+        "__redacted__": true
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// === Run Summary Log ===\n// Purpose: Produce a one-row statistical summary of this workflow run.\n// Inputs:  All items reaching this end node.\n// Outputs: { timestamp, items_seen, write_ok, values_avg, p50, p90, … } summary.\n// Notes:   Append to a “Run Log” sheet for monitoring and audit trails.\n\nfunction countBy(arr, fn) {\n  const m = Object.create(null);\n  for (const x of arr) {\n    const k = fn(x);\n    if (!k) continue;\n    m[k] = (m[k] || 0) + 1;\n  }\n  return m;\n}\n\nfunction numbers(arr, fn) {\n  const out = [];\n  for (const x of arr) {\n    const v = Number(fn(x));\n    if (Number.isFinite(v)) out.push(v);\n  }\n  return out;\n}\n\nconst js = items.map(i => i.json || {});\nconst now = new Date().toISOString();\n\nconst n = js.length;\nconst write = countBy(js, j => j._write?.status);\nconst valStat = countBy(js, j => j._validateValue?.status);\n\nconst vals = numbers(js, j => j.value);\nvals.sort((a,b)=>a-b);\nconst sum = vals.reduce((a,b)=>a+b, 0);\nconst avg = vals.length ? sum / vals.length : 0;\nconst min = vals.length ? vals[0] : null;\nconst max = vals.length ? vals[vals.length-1] : null;\nconst p50 = vals.length ? vals[Math.floor(vals.length*0.5)] : null;\nconst p90 = vals.length ? vals[Math.floor(vals.length*0.9)] : null;\n\nconst summary = {\n  timestamp: now,\n  // high level\n  items_seen: n,\n  write_ok: write.ok || 0,\n  write_dryrun: write.dry_run || 0,\n  // value stats (only on items that reached this node)\n  values_sum: Number(sum.toFixed(2)),\n  values_avg: Number(avg.toFixed(2)),\n  value_min: min != null ? Number(min.toFixed(2)) : null,\n  value_max: max != null ? Number(max.toFixed(2)) : null,\n  value_p50: p50 != null ? Number(p50.toFixed(2)) : null,\n  value_p90: p90 != null ? Number(p90.toFixed(2)) : null,\n  // validation (if upstream provided _validateValue)\n  values_ok: valStat.ok || 0,\n  values_clamped: valStat.clamped || 0,\n  // convenience flags\n  dryRun_detected: (write.dry_run || 0) > 0,\n  workflow: 'ROAS Calculator',  // <-- change if you like\n  run_id: (typeof crypto !== 'undefined' && crypto.randomUUID)\n            ? crypto.randomUUID() : 'run_' + Date.now(),\n};\n\n// Optional: include a small sample of IDs for debugging\nconst sampleIds = js.slice(0, 3).map(j =>\n  j.leadId ?? j['Lead ID'] ?? j.clickId ?? j['Click ID'] ?? j.jobId ?? null\n).filter(Boolean);\nif (sampleIds.length) summary.sample_ids = sampleIds.join(',');\n\n// Log & emit one row\nconsole.log('[run-summary-end]', summary);\nreturn [{ json: summary }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2368,
+        448
+      ],
+      "id": "REDACTED_ID",
+      "name": "Run Summary Log"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "REDACTED_ID",
+              "leftValue": "={{ $json._status }}",
+              "rightValue": "error",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1472,
+        544
+      ],
+      "id": "REDACTED_ID",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "REDACTED_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "ROAS_Postback_Infomration",
+          "cachedResultUrl": "REDACTED_URL"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 268507894,
+          "mode": "list",
+          "cachedResultName": "Debug Logs",
+          "cachedResultUrl": "REDACTED_URL"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "_status",
+              "displayName": "_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "_errorType",
+              "displayName": "_errorType",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "_errorMessage",
+              "displayName": "_errorMessage",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "_rawPreview",
+              "displayName": "_rawPreview",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "leadId",
+              "displayName": "leadId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "clickId",
+              "displayName": "clickId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1696,
+        544
+      ],
+      "id": "REDACTED_ID",
+      "name": "Append row in sheet",
+      "credentials": {
+        "__redacted__": true
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Estimator (Pricing Logic)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If No Image": {
+      "main": [
+        [
+          {
+            "node": "Combine Image & Form Data",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Intake: New Lead from Google Sheet": {
+      "main": [
+        [
+          {
+            "node": "Clean & Split Image URLs",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "If No Image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean & Split Image URLs": {
+      "main": [
+        [
+          {
+            "node": "Filter Invalid / HEIC Images",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Invalid / HEIC Images": {
+      "main": [
+        [
+          {
+            "node": "Iterate per Photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Iterate per Photo": {
+      "main": [
+        [
+          {
+            "node": "Extract Lead IDs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Visual Item Detector (GPT-4o)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Visual Item Detector (GPT-4o)": {
+      "main": [
+        [
+          {
+            "node": "Iterate per Photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Lead IDs": {
+      "main": [
+        [
+          {
+            "node": "Merge Descriptions + Sheet Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Descriptions + Sheet Data": {
+      "main": [
+        [
+          {
+            "node": "Combine Image & Form Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine Image & Form Data": {
+      "main": [
+        [
+          {
+            "node": "AI Estimator (Pricing Logic)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Estimator (Pricing Logic)": {
+      "main": [
+        [
+          {
+            "node": "Parse AI JSON Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse AI JSON Output": {
+      "main": [
+        [
+          {
+            "node": "Format for Google Ads ROAS Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format for Google Ads ROAS Sheet": {
+      "main": [
+        [
+          {
+            "node": "Validate Value Bounds",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Value Bounds": {
+      "main": [
+        [
+          {
+            "node": "Normalize Timestamp + Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Timestamp + Key": {
+      "main": [
+        [
+          {
+            "node": "Write Governor (Dedupe & Limit)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Governor (Dedupe & Limit)": {
+      "main": [
+        [
+          {
+            "node": "Write to ROAS Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Run Summary Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Append row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "_note": "Public-safe version. Credentials, document IDs, and URLs redacted. Workflow logic unchanged."
+}
